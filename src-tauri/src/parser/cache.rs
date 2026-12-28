@@ -87,10 +87,14 @@ impl SessionCache {
     /// Returns what was read and whether the walk reached the end. Directories are
     /// visited in order but each one's files newest first, so the recently used sessions
     /// land on screen before the rest of the history.
+    ///
+    /// `on_progress` runs after every file, so it is handed a way to get the sessions read
+    /// so far rather than the list itself: copying that list per file is quadratic, and on a
+    /// few thousand sessions it was nearly all the work a warm re-walk did.
     pub fn discover_all_project_sessions_streaming(
         &self,
         project_dirs: &[String],
-        on_progress: &mut impl FnMut(&[SessionInfo], &ScanCounts) -> bool,
+        on_progress: &mut impl FnMut(&dyn Fn() -> Vec<SessionInfo>, &ScanCounts) -> bool,
         counts: &mut ScanCounts,
     ) -> (Vec<SessionInfo>, bool) {
         let mut all: Vec<SessionInfo> = Vec::new();
@@ -105,9 +109,12 @@ impl SessionCache {
                 &mut |found, counts| {
                     // What the caller sees is every directory finished so far plus this
                     // one's progress, not just the directory being walked.
-                    let mut combined = seen_so_far.clone();
-                    combined.extend_from_slice(found);
-                    on_progress(&combined, counts)
+                    let read_so_far = || {
+                        let mut combined = seen_so_far.clone();
+                        combined.extend_from_slice(found);
+                        combined
+                    };
+                    on_progress(&read_so_far, counts)
                 },
                 counts,
             );
@@ -188,7 +195,7 @@ mod tests {
         let (sessions, completed) = cache.discover_all_project_sessions_streaming(
             &dirs,
             &mut |found, counts| {
-                seen.push((found.len(), counts.files, counts.bytes));
+                seen.push((found().len(), counts.files, counts.bytes));
                 true
             },
             &mut counts,
@@ -223,7 +230,7 @@ mod tests {
         cache.discover_all_project_sessions_streaming(
             &dirs,
             &mut |found, _| {
-                last_batch = found.len();
+                last_batch = found().len();
                 true
             },
             &mut counts,

@@ -15,6 +15,7 @@
 //! - **It walks newest first**, so the sessions someone opened the app for arrive in the
 //!   first moments rather than the last.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,9 +29,14 @@ use crate::parser::session::{measure_session_files, ScanCounts, SessionInfo};
 use crate::state::SseEvent;
 use crate::AppHandle;
 
-/// How long a finished index stays good before a walk is started to refresh it. Short:
-/// a warm re-walk is stat-only and costs almost nothing.
+/// How long a finished index stays good, at least, before a walk is started to refresh it.
 const REFRESH_AFTER: Duration = Duration::from_secs(2);
+
+/// How long it stays good for each second its walk took. A warm re-walk only stats files,
+/// but over thousands of them, or a slow mount, that is still seconds. The picker asks
+/// every couple of seconds while it is open, so without this one walk would follow another
+/// for as long as the page is.
+const REST_PER_WALK: u32 = 4;
 
 /// How long the very first request for a set of directories waits on the walk before
 /// answering with whatever it has. A small projects directory finishes well inside this,
@@ -89,9 +95,15 @@ pub struct IndexProgress {
 /// What a walk has read for one set of project directories.
 struct Indexed {
     dirs: Vec<String>,
-    at: Instant,
+    /// When the sessions held stop being good enough to serve without starting a walk.
+    good_until: Instant,
     sessions: Vec<SessionInfo>,
     progress: IndexProgress,
+}
+
+/// The directory a session file sits in, as it is spelled in the project directories.
+fn project_dir_of(session: &SessionInfo) -> Option<&str> {
+    std::path::Path::new(&session.path).parent()?.to_str()
 }
 
 /// The walk currently running, if any.
@@ -129,16 +141,21 @@ impl Indexer {
         app: Option<AppHandle>,
     ) -> (Vec<SessionInfo>, IndexProgress) {
         let held = match indexer.indexed.lock() {
-            Ok(indexed) => indexed
-                .as_ref()
-                .filter(|i| i.dirs == dirs)
-                .map(|i| (i.sessions.clone(), i.progress.clone(), i.at.elapsed())),
+            Ok(mut indexed) => {
+                Self::carry_over(&mut indexed, dirs);
+                indexed
+                    .as_ref()
+                    .filter(|i| i.dirs == dirs)
+                    .map(|i| (i.sessions.clone(), i.progress.clone(), i.good_until))
+            }
             Err(_) => None,
         };
 
         match held {
             // In hand and recent enough to serve as is.
-            Some((sessions, progress, age)) if progress.done && age < REFRESH_AFTER => {
+            Some((sessions, progress, good_until))
+                if progress.done && Instant::now() < good_until =>
+            {
                 (sessions, progress)
             }
             // Either a walk is still running, or what we hold has gone stale and one
@@ -153,6 +170,41 @@ impl Indexer {
                 Self::wait_briefly(indexer, dirs)
             }
         }
+    }
+
+    /// Keep a finished index when the set of directories changes, minus the directories
+    /// that are gone. A project folder appears whenever Claude Code runs somewhere new;
+    /// starting over from an empty list each time emptied the picker. What is new is read
+    /// by the walk the caller starts next.
+    fn carry_over(indexed: &mut Option<Indexed>, dirs: &[String]) {
+        let Some(held) = indexed.as_mut() else { return };
+        if held.dirs == dirs || !held.progress.done {
+            return;
+        }
+        let wanted: HashSet<&str> = dirs.iter().map(String::as_str).collect();
+        let known: HashSet<&str> = held.dirs.iter().map(String::as_str).collect();
+        if wanted.is_disjoint(&known) {
+            return;
+        }
+        // Directories that went away, or came in another order, leave nothing to read.
+        if !wanted.is_subset(&known) {
+            held.good_until = Instant::now();
+        }
+        held.sessions
+            .retain(|s| project_dir_of(s).is_some_and(|d| wanted.contains(d)));
+        held.dirs = dirs.to_vec();
+    }
+
+    /// Whether a finished index for `dirs` is already in hand, so that a walk over them is
+    /// a refresh rather than a first read.
+    fn holds_finished(&self, dirs: &[String]) -> bool {
+        self.indexed
+            .lock()
+            .map(|i| {
+                i.as_ref()
+                    .is_some_and(|i| i.dirs == dirs && i.progress.done)
+            })
+            .unwrap_or(false)
     }
 
     /// What the walk has for `dirs`, giving it up to [`FIRST_WAIT`] to finish first.
@@ -224,17 +276,23 @@ impl Indexer {
         app: Option<AppHandle>,
     ) {
         let started = Instant::now();
+        // A refresh keeps quiet until it is done: the complete list in hand is better than
+        // the first part of a new one, and a bar that restarts says nothing useful.
+        let refreshing = self.holds_finished(&dirs);
         let total = measure_session_files(&dirs);
-        self.publish(
-            &dirs,
-            None,
-            IndexProgress {
-                total_files: total.files,
-                total_bytes: total.bytes,
-                ..IndexProgress::default()
-            },
-            &app,
-        );
+        if !refreshing {
+            self.publish(
+                &dirs,
+                None,
+                IndexProgress {
+                    total_files: total.files,
+                    total_bytes: total.bytes,
+                    ..IndexProgress::default()
+                },
+                started.elapsed(),
+                &app,
+            );
+        }
 
         let mut last_progress = Instant::now();
         let mut last_publish = Instant::now();
@@ -248,7 +306,7 @@ impl Indexer {
             let Ok(cache) = cache.lock() else { return };
             cache.discover_all_project_sessions_streaming(
                 &dirs,
-                &mut |found, counts| {
+                &mut |read_so_far, counts| {
                     if !self.is_current(generation) {
                         return false;
                     }
@@ -263,13 +321,16 @@ impl Indexer {
                         total_bytes: total.bytes.max(counts.bytes),
                         done: false,
                     };
-                    if last_publish.elapsed() >= PUBLISH_INTERVAL {
+                    if refreshing {
+                        // Nothing to say until the end.
+                    } else if last_publish.elapsed() >= PUBLISH_INTERVAL {
                         last_publish = Instant::now();
                         last_progress = Instant::now();
-                        self.publish(&dirs, Some(found.to_vec()), progress, &app);
+                        let took = started.elapsed();
+                        self.publish(&dirs, Some(read_so_far()), progress, took, &app);
                     } else if last_progress.elapsed() >= PROGRESS_INTERVAL {
                         last_progress = Instant::now();
-                        self.publish(&dirs, None, progress, &app);
+                        self.publish(&dirs, None, progress, started.elapsed(), &app);
                     }
 
                     // Rest in proportion to the reading just done. Files served from the
@@ -289,12 +350,14 @@ impl Indexer {
         if !completed || !self.is_current(generation) {
             return;
         }
-        eprintln!(
-            "Indexed {} sessions ({:.2} GB) in {:.1}s",
-            sessions.len(),
-            total.bytes as f64 / 1e9,
-            started.elapsed().as_secs_f64()
-        );
+        if !refreshing {
+            eprintln!(
+                "Indexed {} sessions ({:.2} GB) in {:.1}s",
+                sessions.len(),
+                total.bytes as f64 / 1e9,
+                started.elapsed().as_secs_f64()
+            );
+        }
         self.publish(
             &dirs,
             Some(sessions),
@@ -305,6 +368,7 @@ impl Indexer {
                 total_bytes: total.bytes,
                 done: true,
             },
+            started.elapsed(),
             &app,
         );
         if let Ok(mut run) = self.run.lock() {
@@ -318,28 +382,34 @@ impl Indexer {
     ///
     /// `sessions` is `None` for a progress-only tick: the bar moves several times
     /// between publishes, and re-sending the list each time would put the whole picker
-    /// on the wire four times a second.
+    /// on the wire four times a second. `took` is how long the walk has run.
     fn publish(
         &self,
         dirs: &[String],
         sessions: Option<Vec<SessionInfo>>,
         progress: IndexProgress,
+        took: Duration,
         app: &Option<AppHandle>,
     ) {
-        let published_sessions = sessions.is_some();
+        let mut published_sessions = sessions.is_some();
+        let good_until = Instant::now() + REFRESH_AFTER.max(took * REST_PER_WALK);
         if let Ok(mut indexed) = self.indexed.lock() {
             match indexed.as_mut() {
                 Some(existing) if existing.dirs == dirs => {
                     if let Some(sessions) = sessions {
+                        // Asking the picker to fetch a list it already has would only
+                        // bring it back here to ask for another walk.
+                        published_sessions =
+                            !existing.progress.done || existing.sessions != sessions;
                         existing.sessions = sessions;
-                        existing.at = Instant::now();
+                        existing.good_until = good_until;
                     }
                     existing.progress = progress.clone();
                 }
                 _ => {
                     *indexed = Some(Indexed {
                         dirs: dirs.to_vec(),
-                        at: Instant::now(),
+                        good_until,
                         sessions: sessions.unwrap_or_default(),
                         progress: progress.clone(),
                     })
@@ -487,6 +557,96 @@ mod tests {
         assert!(started.elapsed() < FIRST_WAIT);
         assert_eq!(sessions.len(), 5);
         assert!(progress.done);
+    }
+
+    /// Every `picker-refresh` and `index-progress` sent so far.
+    fn sent(events: &mut broadcast::Receiver<SseEvent>) -> Vec<String> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .map(|e| e.event)
+            .collect()
+    }
+
+    /// Make what is held stale, ask again, and wait for the walk that starts.
+    fn refresh(indexer: &Arc<Indexer>, cache: &Arc<Mutex<SessionCache>>, dirs: &[String]) {
+        indexer.indexed.lock().unwrap().as_mut().unwrap().good_until = Instant::now();
+        Indexer::snapshot(indexer, Arc::clone(cache), dirs, None);
+        for _ in 0..300 {
+            if indexer.run.lock().unwrap().is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the refresh never finished");
+    }
+
+    #[test]
+    fn a_refresh_that_finds_nothing_new_does_not_ask_the_picker_to_fetch() {
+        // The picker answers `picker-refresh` by asking again, which starts the next walk:
+        // announcing an unchanged list kept the two going for as long as a page was open.
+        let indexer = indexer();
+        let cache = cache();
+        let dir = project_dir(3);
+        let dirs = vec![dir.path().to_string_lossy().to_string()];
+        Indexer::snapshot(&indexer, Arc::clone(&cache), &dirs, None);
+        wait_for_index(&indexer, &cache, &dirs);
+
+        let mut events = indexer.events.subscribe();
+        refresh(&indexer, &cache, &dirs);
+        assert!(!sent(&mut events).contains(&"picker-refresh".to_string()));
+
+        std::fs::copy(
+            dir.path().join("session-0.jsonl"),
+            dir.path().join("session-new.jsonl"),
+        )
+        .unwrap();
+        refresh(&indexer, &cache, &dirs);
+        assert!(sent(&mut events).contains(&"picker-refresh".to_string()));
+        let (sessions, _) = Indexer::snapshot(&indexer, cache, &dirs, None);
+        assert_eq!(sessions.len(), 4);
+    }
+
+    #[test]
+    fn the_longer_a_walk_took_the_longer_its_index_stays_good() {
+        let indexer = indexer();
+        let dirs = vec!["/p".to_string()];
+        let done = IndexProgress {
+            done: true,
+            ..IndexProgress::default()
+        };
+        let good_for = |took| {
+            indexer.publish(&dirs, Some(Vec::new()), done.clone(), took, &None);
+            let held = indexer.indexed.lock().unwrap();
+            held.as_ref().unwrap().good_until - Instant::now()
+        };
+
+        assert!(good_for(Duration::from_millis(10)) <= REFRESH_AFTER);
+        assert!(good_for(Duration::from_secs(5)) > Duration::from_secs(19));
+    }
+
+    #[test]
+    fn a_new_project_directory_keeps_the_sessions_already_read() {
+        let indexer = indexer();
+        let cache = cache();
+        let (one, two, gone) = (project_dir(3), project_dir(2), project_dir(4));
+        let path = |d: &tempfile::TempDir| d.path().to_string_lossy().to_string();
+        let before = vec![path(&one), path(&gone)];
+        Indexer::snapshot(&indexer, Arc::clone(&cache), &before, None);
+        wait_for_index(&indexer, &cache, &before);
+
+        let after = vec![path(&one), path(&two)];
+        let (sessions, progress) = Indexer::snapshot(&indexer, Arc::clone(&cache), &after, None);
+        // Straight away: the ones it had, without the directory that went away.
+        assert_eq!(sessions.len(), 3);
+        assert!(progress.done);
+
+        for _ in 0..300 {
+            if indexer.run.lock().unwrap().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (sessions, _) = Indexer::snapshot(&indexer, cache, &after, None);
+        assert_eq!(sessions.len(), 5);
     }
 
     #[test]

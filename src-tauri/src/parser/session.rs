@@ -13,7 +13,7 @@ use super::entry::{cache_creation_from_value, parse_entry, Entry};
 use super::sanitize::is_attachment_block_type;
 
 /// SessionInfo holds metadata about a discovered session file for the picker.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SessionInfo {
     pub path: String,
     pub session_id: String,
