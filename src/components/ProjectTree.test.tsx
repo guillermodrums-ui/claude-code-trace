@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
-import { ProjectTree, useProjectKeys } from "./ProjectTree";
+import { ProjectTree, useProjectItems, useProjectKeys } from "./ProjectTree";
 import { renderHook } from "@testing-library/react";
 import type { SessionInfo } from "../types";
 
@@ -530,5 +530,17 @@ describe("ProjectTree", () => {
     const childIdx = keys.indexOf("-Users-me-claude-code-misc-agents");
     expect(parentIdx).toBeGreaterThan(0);
     expect(childIdx).toBeGreaterThan(parentIdx);
+  });
+
+  it("builds the tree once for everything that reads the same session list", () => {
+    const sessions = [makeSession()];
+    const collapsed = new Set<string>();
+    const first = renderHook(() => useProjectItems(sessions, collapsed)).result.current;
+    expect(renderHook(() => useProjectItems(sessions, collapsed)).result.current).toBe(first);
+    // Another collapse state or another list is another tree.
+    expect(renderHook(() => useProjectItems(sessions, new Set())).result.current).not.toBe(first);
+    expect(renderHook(() => useProjectItems([...sessions], collapsed)).result.current).not.toBe(
+      first,
+    );
   });
 });

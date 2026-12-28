@@ -20,6 +20,12 @@ interface Options {
  * initializer so it exists during the commit phase when card refs are first
  * attached, not later in a `useEffect`. Otherwise the very first batch of
  * cards never gets observed.
+ *
+ * React detaches and re-attaches a callback ref on every render that hands it a new
+ * function, which is every render for a list of cards. That is not a visibility change:
+ * a card counts as gone only if it is still detached once the commit is over. Treating the
+ * re-attach as one made each refresh re-observe every card, which fired `onChange`, which
+ * refreshed again — a loop that never went idle.
  */
 export function useVisibleSessions(
   onChange: (paths: string[]) => void,
@@ -27,6 +33,8 @@ export function useVisibleSessions(
 ) {
   const visibleRef = useRef<Set<string>>(new Set());
   const elsRef = useRef<Map<string, Element>>(new Map());
+  /** Paths whose ref was detached during the current commit. */
+  const detachedRef = useRef<Set<string>>(new Set());
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handlerRef = useRef(onChange);
@@ -82,36 +90,52 @@ export function useVisibleSessions(
     };
   }, [observer]);
 
-  // Heartbeat: re-emit visible set periodically so callers can refresh stats.
+  // Heartbeat: re-emit visible set periodically so callers can refresh stats. Nobody is
+  // looking at a background tab, so it stays quiet there.
   useEffect(() => {
     if (heartbeatMs <= 0) return;
     const id = setInterval(() => {
-      if (visibleRef.current.size > 0) {
+      if (visibleRef.current.size > 0 && !document.hidden) {
         handlerRef.current(Array.from(visibleRef.current));
       }
     }, heartbeatMs);
     return () => clearInterval(id);
   }, [heartbeatMs]);
 
+  /** Stop tracking a card. */
+  const forget = useCallback(
+    (path: string) => {
+      const el = elsRef.current.get(path);
+      if (el) observer?.unobserve(el);
+      elsRef.current.delete(path);
+      visibleRef.current.delete(path);
+    },
+    [observer],
+  );
+
   /** Returns a callback ref for a given session path. */
   const register = useCallback(
     (path: string) => {
       return (el: HTMLElement | null) => {
         if (!observer) return;
-        const prev = elsRef.current.get(path);
-        if (prev && prev !== el) {
-          observer.unobserve(prev);
-          visibleRef.current.delete(path);
-          elsRef.current.delete(path);
+        if (!el) {
+          detachedRef.current.add(path);
+          // React re-attaches within the same synchronous commit, so by the time this
+          // runs a path still in the set belongs to a card that really went away.
+          queueMicrotask(() => {
+            if (detachedRef.current.delete(path)) forget(path);
+          });
+          return;
         }
-        if (el) {
-          el.dataset.path = path;
-          observer.observe(el);
-          elsRef.current.set(path, el);
-        }
+        detachedRef.current.delete(path);
+        if (elsRef.current.get(path) === el) return;
+        forget(path);
+        el.dataset.path = path;
+        observer.observe(el);
+        elsRef.current.set(path, el);
       };
     },
-    [observer],
+    [observer, forget],
   );
 
   return register;

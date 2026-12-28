@@ -98,7 +98,9 @@ function worktreeRootKey(key: string): string | null {
 
 /** True when some other key is a prefix-ancestor of `key` (i.e. a real session can anchor it). */
 function hasRealAncestor(key: string, keys: ReadonlySet<string>): boolean {
-  for (const k of keys) if (k !== key && key.startsWith(k + "-")) return true;
+  for (let i = key.indexOf("-"); i !== -1; i = key.indexOf("-", i + 1)) {
+    if (keys.has(key.slice(0, i))) return true;
+  }
   return false;
 }
 
@@ -122,6 +124,54 @@ function nestsUnder(node: ProjectNode, candidate: ProjectNode): boolean {
     return isRealDescendant(node.origin, candidate.origin);
   }
   return node.key.startsWith(candidate.key + "-");
+}
+
+/**
+ * Finds the node a project nests under without comparing it to every other project: an
+ * ancestor's key (or directory) is always a prefix of its descendant's, so it is enough to
+ * look those prefixes up. With a couple of thousand project folders, comparing all pairs
+ * took most of a CPU core on every refresh.
+ */
+class ParentIndex {
+  private byKey = new Map<string, TreeNode[]>();
+  private byOrigin = new Map<string, TreeNode[]>();
+  private order = new Map<TreeNode, number>();
+
+  add(tn: TreeNode): void {
+    this.order.set(tn, this.order.size);
+    push(this.byKey, tn.node.key, tn);
+    if (tn.node.origin) push(this.byOrigin, tn.node.origin.replace(/\/+$/, ""), tn);
+  }
+
+  /** The longest-keyed node that `node` nests under; the first one added wins a tie. */
+  find(node: ProjectNode): TreeNode | undefined {
+    let parent: TreeNode | undefined;
+    const consider = (candidates: TreeNode[] | undefined) => {
+      for (const candidate of candidates ?? []) {
+        if (!nestsUnder(node, candidate.node)) continue;
+        const longer = parent ? candidate.node.key.length - parent.node.key.length : 1;
+        if (longer > 0 || (longer === 0 && this.order.get(candidate)! < this.order.get(parent!)!)) {
+          parent = candidate;
+        }
+      }
+    };
+    const { key, origin } = node;
+    for (let i = key.indexOf("-"); i !== -1; i = key.indexOf("-", i + 1)) {
+      consider(this.byKey.get(key.slice(0, i)));
+    }
+    if (origin) {
+      for (let i = origin.indexOf("/"); i !== -1; i = origin.indexOf("/", i + 1)) {
+        consider(this.byOrigin.get(origin.slice(0, i)));
+      }
+    }
+    return parent;
+  }
+}
+
+function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
 }
 
 export function buildTree(nodes: ProjectNode[]): TreeNode[] {
@@ -148,20 +198,16 @@ export function buildTree(nodes: ProjectNode[]): TreeNode[] {
   const sorted = [...input].toSorted((a, b) => a.key.length - b.key.length);
   const roots: TreeNode[] = [];
   const all: TreeNode[] = [];
+  const index = new ParentIndex();
+  const track = (tn: TreeNode) => {
+    all.push(tn);
+    index.add(tn);
+  };
 
   for (const node of sorted) {
-    let parent: TreeNode | undefined;
-    for (const candidate of all) {
-      if (
-        nestsUnder(node, candidate.node) &&
-        (!parent || candidate.node.key.length > parent.node.key.length)
-      ) {
-        parent = candidate;
-      }
-    }
-
+    const parent = index.find(node);
     const tn: TreeNode = { node, children: [] };
-    all.push(tn);
+    track(tn);
 
     if (parent) {
       // Split the suffix by "--" to find intermediate path segments.
@@ -186,7 +232,7 @@ export function buildTree(nodes: ProjectNode[]): TreeNode[] {
               children: [],
             };
             attachTo.children.push(vn);
-            all.push(vn);
+            track(vn);
           }
           vn.node = {
             ...vn.node,

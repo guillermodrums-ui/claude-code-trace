@@ -620,3 +620,32 @@ describe("buildFlatItems", () => {
     expect(keys[3]).toBe("-Users-me-backend-worktrees-EC-789");
   });
 });
+
+const node = (key: string, origin?: string) => ({
+  name: key,
+  key,
+  origin,
+  sessionCount: 1,
+  hasOngoing: false,
+});
+
+describe("buildTree parent lookup", () => {
+  it("picks the nearest of several ancestors", () => {
+    const roots = buildTree([node("-a"), node("-a-b"), node("-a-b-c")]);
+    expect(roots).toHaveLength(1);
+    expect(roots[0].children[0].children[0].node.key).toBe("-a-b-c");
+  });
+
+  it("finds an ancestor by directory when the keys are unrelated", () => {
+    const roots = buildTree([
+      node("repo", "/home/me/app/"),
+      node("some-tree", "/home/me/app/wt/x"),
+    ]);
+    expect(roots).toHaveLength(1);
+    expect(roots[0].children[0].node.key).toBe("some-tree");
+  });
+
+  it("does not nest a directory that only shares the start of its name", () => {
+    expect(buildTree([node("-a-app", "/a/app"), node("-a-app-2", "/a/app-2")])).toHaveLength(2);
+  });
+});

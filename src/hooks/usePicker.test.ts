@@ -93,6 +93,40 @@ describe("usePicker", () => {
     expect(result.current.allSessions[0].is_ongoing).toBe(true);
   });
 
+  it("holds picker-refresh signals in a background tab and catches up once when shown", async () => {
+    let calls = 0;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "discover_sessions") {
+        calls += 1;
+        return Promise.resolve([session("/a.jsonl", true)]);
+      }
+      return Promise.resolve([]);
+    });
+    renderHook(() => usePicker());
+    await act(async () => {});
+
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    await act(async () => {
+      emit("picker-refresh", {});
+      emit("picker-refresh", {});
+      emit("picker-refresh", {});
+    });
+    expect(calls).toBe(0);
+
+    hidden.mockReturnValue(false);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(calls).toBe(1);
+
+    // Nothing was missed since, so showing the tab again asks for nothing.
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(calls).toBe(1);
+    hidden.mockRestore();
+  });
+
   it("picker-refresh signal re-fetches sessions via discover_sessions", async () => {
     const initial = [session("/a.jsonl", true)];
     const refreshed = [session("/a.jsonl", true), session("/b.jsonl", false)];

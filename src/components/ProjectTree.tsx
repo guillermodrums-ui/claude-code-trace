@@ -24,6 +24,23 @@ interface ProjectTreeProps {
 }
 
 /**
+ * The tree for a session list, built once: the sidebar and both hooks below read the same
+ * one on every refresh. Keyed weakly by the list, so it goes away with it.
+ */
+const builtTrees = new WeakMap<
+  SessionInfo[],
+  { collapsedKeys?: ReadonlySet<string>; items: FlatItem[] }
+>();
+
+function flatItemsOf(sessions: SessionInfo[], collapsedKeys?: ReadonlySet<string>): FlatItem[] {
+  const built = builtTrees.get(sessions);
+  if (built && built.collapsedKeys === collapsedKeys) return built.items;
+  const items = buildFlatItems(sessions, collapsedKeys);
+  builtTrees.set(sessions, { collapsedKeys, items });
+  return items;
+}
+
+/**
  * Returns the ordered list of selectable keys as displayed in the tree.
  * Index 0 = null ("All Projects"), then project keys and group keys in tree order.
  */
@@ -32,7 +49,7 @@ export function useProjectKeys(
   collapsedKeys?: ReadonlySet<string>,
 ): (string | null)[] {
   return useMemo(() => {
-    const flat = buildFlatItems(sessions, collapsedKeys);
+    const flat = flatItemsOf(sessions, collapsedKeys);
     return flat.map((f) => f.key);
   }, [sessions, collapsedKeys]);
 }
@@ -42,7 +59,7 @@ export function useProjectItems(
   sessions: SessionInfo[],
   collapsedKeys?: ReadonlySet<string>,
 ): FlatItem[] {
-  return useMemo(() => buildFlatItems(sessions, collapsedKeys), [sessions, collapsedKeys]);
+  return useMemo(() => flatItemsOf(sessions, collapsedKeys), [sessions, collapsedKeys]);
 }
 
 // Horizontal spacing per depth level (px).
@@ -99,10 +116,7 @@ export function ProjectTree({
   refreshing,
   style,
 }: ProjectTreeProps) {
-  const allItems = useMemo(
-    () => buildFlatItems(sessions, collapsedKeys),
-    [sessions, collapsedKeys],
-  );
+  const allItems = useMemo(() => flatItemsOf(sessions, collapsedKeys), [sessions, collapsedKeys]);
 
   const scrollRef = useScrollToSelected(highlightedIndex);
 

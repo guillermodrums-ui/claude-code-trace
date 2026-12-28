@@ -628,6 +628,33 @@ describe("SessionPicker", () => {
       );
     });
 
+    // The caller answers onVisiblePathsChange by fetching the list again, so a re-render
+    // that looked like a visibility change would keep the picker refreshing forever.
+    it("does not observe the cards again when a refresh re-renders the same sessions", async () => {
+      const onVisible = vi.fn();
+      const list = () => (
+        <SessionPicker
+          index={indexed}
+          sessions={[
+            makeSession({ path: "/a.jsonl", session_id: "a", first_message: "alpha" }),
+            makeSession({ path: "/b.jsonl", session_id: "b", first_message: "beta" }),
+          ]}
+          loading={false}
+          searchQuery=""
+          selectedIndex={0}
+          onSelect={vi.fn()}
+          onSearchChange={vi.fn()}
+          onVisiblePathsChange={onVisible}
+        />
+      );
+      const { rerender } = render(list());
+      await act(async () => {
+        rerender(list());
+      });
+      expect(FakeIO.last!.observed).toHaveLength(2);
+      expect(FakeIO.last!.unobserve).not.toHaveBeenCalled();
+    });
+
     it("works without onVisiblePathsChange (no-op observer)", () => {
       const sessions = [makeSession()];
       expect(() =>

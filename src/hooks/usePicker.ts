@@ -102,7 +102,7 @@ export function usePicker(selectedProject: string | null = null, searchQuery = "
 
   // The backend emits a lightweight signal (no payload). Re-fetch project dirs
   // first so newly created project folders are discovered, then fetch sessions.
-  useTauriEvent<unknown>("picker-refresh", async () => {
+  const refreshFromBackend = useCallback(async () => {
     try {
       const freshDirs = await invoke<string[]>("get_project_dirs");
       projectDirsRef.current = freshDirs;
@@ -112,7 +112,28 @@ export function usePicker(selectedProject: string | null = null, searchQuery = "
       const dirs = projectDirsRef.current;
       if (dirs) fetchSessions(dirs).catch(console.error);
     }
+  }, [fetchSessions]);
+
+  // Any write under the projects directory sends the signal, so while an agent works it
+  // arrives every second or so. A background tab only remembers that it is out of date and
+  // catches up, once, when it is looked at again.
+  const missedRefreshRef = useRef(false);
+  useTauriEvent<unknown>("picker-refresh", async () => {
+    if (document.hidden) {
+      missedRefreshRef.current = true;
+      return;
+    }
+    await refreshFromBackend();
   });
+  useEffect(() => {
+    const catchUp = () => {
+      if (document.hidden || !missedRefreshRef.current) return;
+      missedRefreshRef.current = false;
+      void refreshFromBackend();
+    };
+    document.addEventListener("visibilitychange", catchUp);
+    return () => document.removeEventListener("visibilitychange", catchUp);
+  }, [refreshFromBackend]);
 
   // How far the backend has got walking the project directories, several times a second
   // while it runs. Only the bar moves on these: the walk sends a `picker-refresh` of its

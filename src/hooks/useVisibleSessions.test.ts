@@ -155,6 +155,80 @@ describe("useVisibleSessions", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it("stays quiet on the heartbeat while the tab is in the background", () => {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    const onChange = vi.fn();
+    const { result } = renderHook(() =>
+      useVisibleSessions(onChange, { debounceMs: 50, heartbeatMs: 1000 }),
+    );
+    const el = document.createElement("div");
+    act(() => {
+      result.current("/a.jsonl")(el);
+      FakeIO.last!.trigger([{ el, isIntersecting: true }]);
+      vi.advanceTimersByTime(50);
+    });
+    onChange.mockClear();
+
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(onChange).not.toHaveBeenCalled();
+
+    hidden.mockReturnValue(false);
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(["/a.jsonl"]);
+    hidden.mockRestore();
+  });
+
+  it("keeps a card's visibility when a render detaches and re-attaches its ref", async () => {
+    const onChange = vi.fn();
+    const { result } = renderHook(() => useVisibleSessions(onChange, { heartbeatMs: 1000 }));
+    const el = document.createElement("div");
+    act(() => {
+      result.current("/a.jsonl")(el);
+      FakeIO.last!.trigger([{ el, isIntersecting: true }]);
+      vi.advanceTimersByTime(150);
+    });
+    onChange.mockClear();
+
+    // What React does when a render passes a new callback ref for the same element.
+    await act(async () => {
+      result.current("/a.jsonl")(null);
+      result.current("/a.jsonl")(el);
+    });
+
+    expect(FakeIO.last!.observe).toHaveBeenCalledOnce();
+    expect(FakeIO.last!.unobserve).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(["/a.jsonl"]);
+  });
+
+  it("forgets a card that is really gone", async () => {
+    const onChange = vi.fn();
+    const { result } = renderHook(() => useVisibleSessions(onChange, { heartbeatMs: 1000 }));
+    const el = document.createElement("div");
+    act(() => {
+      result.current("/a.jsonl")(el);
+      FakeIO.last!.trigger([{ el, isIntersecting: true }]);
+      vi.advanceTimersByTime(150);
+    });
+    onChange.mockClear();
+
+    await act(async () => {
+      result.current("/a.jsonl")(null);
+    });
+
+    expect(FakeIO.last!.unobserve).toHaveBeenCalledWith(el);
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("disconnects the observer on unmount", () => {
     const { unmount } = renderHook(() => useVisibleSessions(vi.fn()));
     const observer = FakeIO.last!;
